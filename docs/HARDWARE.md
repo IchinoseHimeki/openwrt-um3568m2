@@ -61,7 +61,7 @@ M.2 插槽用于 NVMe 扩展。
 
 ## eMMC 与启动布局
 
-设备使用 MBR 分区表，启动链为卖家 SPL、U-Boot 和 `boot.scr`。p1 保存内核与设备树，p2 保存 ext4 根文件系统。
+设备使用 MBR 分区表，启动链为 SPL、U-Boot 和 `boot.scr`。p1 保存内核与设备树，p2 保存 ext4 根文件系统。
 
 扇区大小为 512 字节。
 
@@ -71,9 +71,9 @@ M.2 插槽用于 NVMe 扩展。
 | 镜像 p2 | 196608 | 随构建配置确定 | 随 rootfs 大小确定 | OpenWrt 根文件系统 |
 | 实机扩容后 p2 | 196608 | 60874752 | 约 29.03 GiB | 扩容后的根文件系统 |
 
-实机记录中的 eMMC 设备为 `mmcblk1`，根分区为 `PARTUUID=5452574f-02`。扩容先核对 ext4 根挂载的主次设备号与启动 PARTUUID，升级在进入 RAM 前核实同一根分区。两者都会拒绝检测到的同签名克隆盘。实际机号以本次启动为准。
+实机记录中的 eMMC 设备为 `mmcblk1`，根分区为 `PARTUUID=5452574f-02`。扩容先核对 ext4 根挂载的主次设备号与启动 PARTUUID，升级在进入 RAM 前核实同一根分区。两者都会拒绝检测到的同签名克隆盘。设备名以本次启动为准。
 
-本项目复用卖家启动链，组装时替换内核、DTB 和根文件系统。实现见 [维护说明](MAINTENANCE.md)。
+组装时保留启动链，替换内核、DTB 和根文件系统。详见[构建镜像](Build.md)和[分区扩容](Expansion.md)。
 
 ## 串口与状态灯
 
@@ -83,7 +83,7 @@ UART2 控制器地址为 `fe660000`，设备树指定 `stdout-path = "serial2:15
 picocom -b 1500000 /dev/ttyUSB0
 ```
 
-实测针脚顺序和电平后，连接 GND 与交叉的 TX/RX 三线。
+先确认针脚顺序和电平，再连接 GND 并交叉连接 TX 和 RX。
 
 设备树中的 LED 定义如下。
 
@@ -92,7 +92,7 @@ picocom -b 1500000 /dev/ttyUSB0
 | 绿色 | GPIO0_B7 | 高电平 | `led-boot`、`led-running`、`led-upgrade` |
 | 红色 | GPIO2_D7 | 高电平 | `led-failsafe` |
 
-原厂 `adc-keys/key-menu` 缺少有效键码，设备树转换器会禁用该子节点。
+`adc-keys/key-menu` 缺少有效键码，设备树转换器会禁用该子节点。
 
 ## 固件适配要点
 
@@ -100,7 +100,7 @@ picocom -b 1500000 /dev/ttyUSB0
 - 保留 `CONFIG_ARM_GIC_V3_ITS=y`、`CONFIG_ROCKCHIP_ERRATUM_3568002=y` 和设备树中的 ITS `dma-noncoherent`。它们对应 RK3568 中断控制器的处理。
 - GMAC 使用 `rgmii-id`，由 PHY 提供时钟延迟。
 - 从 OpenWrt 生成的 `root.ext4` 组装镜像，保留文件权限、所有者和设备节点。
-- p1 只有 32 MiB，新增功能优先使用模块包，检查内核与 DTB 是否仍能装入启动分区。
+- p1 共 32 MiB，打包时内核与 DTB 的总大小上限为 30 MiB。新增功能优先使用模块包。
 
 ## 板级核对清单
 
@@ -108,4 +108,4 @@ picocom -b 1500000 /dev/ttyUSB0
 - 核对 PWR/RUN 与 GPIO LED 的对应关系、RST 接线、USB 速率、HDMI 模式及 Type-C 供电规格。
 - 核对 SATA 布线、M.2 插槽尺寸与 Key 类型，记录 NVMe 所用 PCIe 通道、枚举及启动结果。
 
-[实机验收](MAINTENANCE.md#实机验收)
+[实机验收](Testing.md) · [返回手册](Home.md)
