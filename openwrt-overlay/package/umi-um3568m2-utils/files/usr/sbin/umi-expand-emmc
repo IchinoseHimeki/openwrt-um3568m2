@@ -1,0 +1,262 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Only apply may change the partition table. Boot-time finish never reboots.
+set -eu
+export LC_ALL=C
+umask 077
+PENDING=/etc/umi-expand-emmc.pending
+LOCK=/tmp/umi-sysupgrade.lock
+PART_START=196608
+
+die() { echo "umi-expand-emmc: $*" >&2; exit 1; }
+
+# Both the target (arm64) and the host fixtures are little-endian.
+hex() {
+    local bytes
+    bytes="$(od -An -v -tx1 -j "$2" -N "$3" "$1")" || die "cannot read $1"
+    bytes="$(printf '%s' "$bytes" | tr -d ' \n')"
+    [ "${#bytes}" -eq "$((2 * $3))" ] || die "short read from $1"
+    printf '%s\n' "$bytes"
+}
+
+u32() {
+    local n
+    n="$(od -An -tu4 -j "$2" -N 4 "$1")" || die "cannot read $1"
+    n="$(printf '%s' "$n" | tr -d ' \n')"
+    case "$n" in ''|*[!0-9]*) die "bad integer at $1+$2" ;; esac
+    printf '%s\n' "$n"
+}
+
+root_device() {
+    local dev sys
+    # /dev/root is often an alias. Use the actual major:minor of the whole ext4 mount.
+    dev="$(awk '
+        $5 == "/" {
+            n++
+            for (i = 7; i <= NF && $i != "-"; i++) {}
+            if ($4 == "/" && $(i+1) == "ext4" && $6 ~ /(^|,)rw(,|$)/) d = $3
+        }
+        END { if (n != 1 || d == "") exit 1; print d }
+    ' /proc/self/mountinfo)" || die "need a unique writable ext4 root"
+    sys="$(readlink -f "/sys/dev/block/$dev")" || die "unknown root device"
+    PART_NAME="${sys##*/}"
+    case "$PART_NAME" in
+        mmcblk0p2|mmcblk1p2) ;;
+        *) die "root must be eMMC partition 2" ;;
+    esac
+    DISK_NAME="${PART_NAME%p2}"
+    SYS="/sys/class/block/$DISK_NAME"
+    ROOT_DEV="/dev/$PART_NAME"
+    DISK="/dev/$DISK_NAME"
+    [ -b "$ROOT_DEV" ] && [ -b "$DISK" ] && [ -b "${DISK}p1" ] ||
+        die "missing eMMC device nodes"
+    [ "$sys" = "$(readlink -f "$SYS/$PART_NAME")" ] &&
+        [ "$(cat "$sys/dev")" = "$dev" ] && [ "$(cat "$sys/partition")" = 2 ] ||
+        die "root device mismatch"
+}
+
+check_boot_disk() {
+    local id root device other other_id
+    # boot.scr uses p2's MBR PARTUUID. Linux may find a clone first, even
+    # on a non-MMC bus. Only the mounted eMMC is ever a write candidate.
+    id="$(u32 "$DISK" 440)"
+    root="$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^root=/) { n++; arg=tolower($i) } }
+                 END { if (n != 1) exit 1; print arg }' /proc/cmdline)" ||
+        die "missing or ambiguous boot root"
+    [ "$id" != 0 ] && [ "$root" = "root=partuuid=$(printf '%08x' "$id")-02" ] ||
+        die "boot PARTUUID does not match mounted eMMC p2"
+    for device in /sys/class/block/*; do
+        other="${device##*/}"
+        case "$other" in
+            "$DISK_NAME") continue ;;
+            mmcblk[0-9]|mmcblk[0-9][0-9]|sd[a-z]*|vd[a-z]*|nvme[0-9]*n[0-9]*) ;;
+            *) continue ;;
+        esac
+        [ ! -e "$device/partition" ] || continue
+        # USB card readers may register a disk before media is present.
+        [ "$(cat "$device/size")" != 0 ] || continue
+        [ -b "/dev/$other" ] || die "cannot check disk ID on $other"
+        other_id="$(u32 "/dev/$other" 440)"
+        [ "$other_id" != "$id" ] || die "ambiguous disk ID; remove the clone on $other"
+    done
+}
+
+read_mbr() {
+    local file="$1"
+    [ "$(hex "$file" 510 2)" = 55aa ] &&
+        [ "$(hex "$file" 450 1)" = 83 ] && [ "$(hex "$file" 466 1)" = 83 ] &&
+        [ "$(hex "$file" 478 32)" = 0000000000000000000000000000000000000000000000000000000000000000 ] ||
+        die "expected MBR Linux partitions in slots 1 and 2 only"
+    [ "$(u32 "$file" 454)" = 65536 ] && [ "$(u32 "$file" 458)" = 65536 ] &&
+        [ "$(u32 "$file" 470)" = "$PART_START" ] || die "unknown partition offsets"
+    MBR_SIZE="$(u32 "$file" 474)"
+    [ "$MBR_SIZE" -gt 0 ] && [ $((MBR_SIZE % 8)) -eq 0 ] &&
+        [ "$MBR_SIZE" -le "$MAX_SIZE" ] || die "invalid p2 geometry"
+    # Includes boot code, disk signature, p1 and p2's boot flag. sfdisk recalculates CHS.
+    MBR_PREFIX="$(hex "$file" 0 463)"
+}
+
+read_fs() {
+    [ "$(hex "$ROOT_DEV" 1080 2)" = 53ef ] &&
+        [ "$(u32 "$ROOT_DEV" 1048)" = 2 ] && [ "$(u32 "$ROOT_DEV" 1360)" = 0 ] ||
+        die "expected a 4 KiB ext4 root"
+    FS_BLOCKS="$(u32 "$ROOT_DEV" 1028)"
+    [ "$FS_BLOCKS" -gt 0 ] && [ $((FS_BLOCKS * 8)) -le "$PART_SECTORS" ] ||
+        die "invalid ext4 size"
+}
+
+inspect() {
+    local p cid uuid key
+    [ "$(cat /tmp/sysinfo/board_name)" = umi,um3568m2 ] || die "wrong board"
+    root_device
+    [ "$(cat "$SYS/device/type")" = MMC ] && [ "$(cat "$SYS/removable")" = 0 ] &&
+        [ "$(cat "$SYS/ro")" = 0 ] && [ "$(cat "$SYS/queue/logical_block_size")" = 512 ] ||
+        die "need writable, non-removable 512-byte-sector eMMC"
+    for p in "$SYS"/"$DISK_NAME"p*; do
+        case "${p##*/}" in "${DISK_NAME}p1"|"$PART_NAME") ;; *) die "unexpected partition" ;; esac
+    done
+    [ "$(cat "$SYS/${DISK_NAME}p1/start")" = 65536 ] &&
+        [ "$(cat "$SYS/${DISK_NAME}p1/size")" = 65536 ] &&
+        [ "$(cat "$SYS/$PART_NAME/start")" = "$PART_START" ] || die "unsupported kernel partition layout"
+    DISK_SECTORS="$(cat "$SYS/size")"
+    PART_SECTORS="$(cat "$SYS/$PART_NAME/size")"
+    [ "$DISK_SECTORS" -gt "$PART_START" ] && [ "$DISK_SECTORS" -le 4294967295 ] ||
+        die "disk capacity outside supported MBR range"
+    MAX_SIZE=$(((DISK_SECTORS - PART_START) / 8 * 8))
+    [ "$PART_SECTORS" -gt 0 ] && [ "$PART_SECTORS" -le "$MAX_SIZE" ] &&
+        [ $((PART_SECTORS % 8)) -eq 0 ] || die "invalid kernel p2 size"
+    read_mbr "$DISK"
+    check_boot_disk
+    read_fs
+    cid="$(cat "$SYS/device/cid")"
+    [ "${#cid}" -eq 32 ] || die "invalid eMMC identifier"
+    uuid="$(hex "$ROOT_DEV" 1128 16)"
+    key="$(printf '%s\n' "$cid" "$uuid" "$DISK_SECTORS" "$MBR_PREFIX" | sha256sum)"
+    ID="${key%% *}"
+    FREE_SECTORS=$((DISK_SECTORS - PART_START - PART_SECTORS))
+}
+
+load_pending() {
+    local version saved extra
+    OLD_SIZE="$PART_SECTORS"
+    TARGET="$PART_SECTORS"
+    STATE=none
+    [ ! -L "$PENDING" ] || die "invalid pending marker"
+    if [ -e "$PENDING" ]; then
+        [ -f "$PENDING" ] || die "invalid pending marker"
+        if [ -s "$PENDING" ]; then
+            read -r version saved OLD_SIZE TARGET extra < "$PENDING" || die "truncated pending marker"
+            [ "$version" = v2 ] && [ "$saved" = "$ID" ] && [ -z "$extra" ] &&
+                [ "$(cat "$PENDING")" = "v2 $ID $OLD_SIZE $TARGET" ] ||
+                die "pending marker does not match this disk and filesystem"
+            case "$OLD_SIZE" in ''|0*|*[!0-9]*) die "bad pending size" ;; esac
+            { [ "$TARGET" = "$MAX_SIZE" ] || [ "$TARGET" = "$OLD_SIZE" ]; } &&
+                [ "$OLD_SIZE" -le "$TARGET" ] &&
+                [ $((OLD_SIZE % 8)) -eq 0 ] || die "bad pending geometry"
+            STATE=pending
+        else
+            # The v1 marker was empty and created only AFTER changing p2.
+            [ "$FREE_SECTORS" -lt 2048 ] || die "unexpected legacy marker on an unexpanded disk"
+            STATE=legacy
+        fi
+    fi
+    if [ "$MBR_SIZE" = "$TARGET" ] && [ "$PART_SECTORS" = "$OLD_SIZE" ] &&
+        [ "$TARGET" != "$OLD_SIZE" ]; then
+        STATE=reboot
+    elif [ "$MBR_SIZE" != "$PART_SECTORS" ] ||
+         { [ "$PART_SECTORS" != "$TARGET" ] && [ "$PART_SECTORS" != "$OLD_SIZE" ]; }; then
+        die "disk/partition table mismatch"
+    fi
+}
+
+status() {
+    printf '%s\n' "root_device=$ROOT_DEV" "disk=$DISK" "p2_start_sector=$PART_START" \
+        "p2_size_sectors=$PART_SECTORS" "disk_size_sectors=$DISK_SECTORS" \
+        "free_tail_sectors=$FREE_SECTORS" "free_tail_mib=$((FREE_SECTORS / 2048))" \
+        "mbr_p2_sectors=$MBR_SIZE" "ext4_blocks=$FS_BLOCKS" "state=$STATE"
+}
+
+finish() {
+    [ "$STATE" != reboot ] || die "reboot required before resize"
+    [ "$PART_SECTORS" = "$TARGET" ] || die "partition change incomplete; retry umi-expand-emmc apply"
+    if [ "$FS_BLOCKS" -lt $((TARGET / 8)) ]; then
+        [ "$STATE" != none ] || die "no pending expansion; run umi-expand-emmc apply"
+        resize2fs "$ROOT_DEV"
+        sync
+        read_fs
+        [ "$FS_BLOCKS" -eq $((TARGET / 8)) ] || die "ext4 did not grow to p2 capacity"
+    fi
+    rm -f "$PENDING"
+    sync
+    echo "eMMC root filesystem is at partition capacity."
+}
+
+apply() {
+    local backup tmp prefix
+    if [ "$STATE" = reboot ]; then
+        echo "p2 already updated; reboot required."
+        sync
+        reboot
+        return
+    fi
+    if [ "$STATE" = none ]; then
+        if [ "$FREE_SECTORS" -ge 262144 ]; then
+            TARGET="$MAX_SIZE"
+        elif [ "$FS_BLOCKS" -eq $((PART_SECTORS / 8)) ]; then
+            echo "No expansion needed (less than 128 MiB free at end)."
+            return
+        else
+            # Recover a v1 interruption between updating p2 and creating the marker.
+            TARGET="$PART_SECTORS"
+        fi
+    fi
+    if [ "$TARGET" != "$PART_SECTORS" ]; then
+        backup="$(mktemp "/root/partition-table-$DISK_NAME.XXXXXX")"
+        sfdisk -d "$DISK" > "$backup.sfdisk"
+        grep -qx 'label: dos' "$backup.sfdisk" || die "sfdisk did not identify a DOS partition table"
+        dd if="$DISK" of="$backup" bs=512 count=1 2>/dev/null
+        prefix="$MBR_PREFIX"
+        read_mbr "$backup"
+        [ "$MBR_PREFIX" = "$prefix" ] && [ "$MBR_SIZE" = "$OLD_SIZE" ] ||
+            die "partition table changed during preparation"
+        echo "Saved MBR $backup and sfdisk dump $backup.sfdisk"
+    fi
+    if [ "$STATE" = none ]; then
+        tmp="$(mktemp "$PENDING.XXXXXX")"
+        printf 'v2 %s %s %s\n' "$ID" "$OLD_SIZE" "$TARGET" > "$tmp"
+        sync
+        mv "$tmp" "$PENDING"
+        STATE=pending
+    fi
+    sync
+    if [ "$TARGET" = "$PART_SECTORS" ]; then
+        finish
+        return
+    fi
+    printf 'start=%s, size=%s, type=83\n' "$PART_START" "$TARGET" |
+        sfdisk --no-reread --no-tell-kernel --wipe never --wipe-partitions never -N 2 "$DISK"
+    sync
+    read_mbr "$DISK"
+    [ "$MBR_PREFIX" = "$prefix" ] && [ "$MBR_SIZE" = "$TARGET" ] ||
+        die "partition update failed readback; check backup before reboot"
+    check_boot_disk
+    echo "Verified p2 growth; rebooting to resize ext4."
+    reboot
+}
+
+case "${1:-}" in
+    status) inspect; load_pending; status ;;
+    apply|finish)
+        mkdir "$LOCK" || die "another upgrade or expansion is active"
+        trap 'rmdir "$LOCK" 2>/dev/null || :' EXIT
+        trap 'exit 1' HUP INT TERM
+        # platform_pre_upgrade redirects capture-services here before checking
+        # this lock. The tmpfs file bridges the handoff to the RAM updater.
+        [ ! -e /tmp/umi-sysupgrade-services ] && [ ! -L /tmp/umi-sysupgrade-services ] ||
+            die "upgrade handoff active; defer expansion until after reboot"
+        inspect
+        load_pending
+        "$1"
+        ;;
+    *) echo "Usage: umi-expand-emmc status|apply|finish" >&2; exit 2 ;;
+esac

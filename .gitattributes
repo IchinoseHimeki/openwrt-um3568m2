@@ -1,0 +1,26 @@
+# Keep source and documentation stable across Linux/macOS/Windows checkouts.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.config text eol=lf
+*.fragment text eol=lf
+
+# Do not attempt textual merges or line-ending conversion for firmware data.
+*.img binary
+*.bin binary
+*.dtb binary
+*.itb binary
+*.ubi binary
+*.ubifs binary
+*.squashfs binary
+*.tar binary
+*.gz binary
+*.xz binary
+*.zip binary
+*.apk binary
+*.ipk binary

@@ -1,0 +1,497 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Experimental, single-slot updater. ONLY p2 and files within p1 are writable targets.
+# Integrity hashes detect corruption; they do not authenticate an untrusted publisher.
+set -Eeuo pipefail
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+umi_phase() {
+    PHASE=$1
+    echo "UMI phase: $PHASE" >&2
+    [[ -z ${LOGDIR:-} ]] || printf '%s\n' "$PHASE" >> "$LOGDIR/phases.log"
+}
+umi_die() {
+    echo "UMI: $*" >&2
+    [[ -z ${LOGDIR:-} ]] || printf 'phase=%s\nerror=%s\n' "${PHASE:-preflight}" "$*" > "$LOGDIR/error.txt"
+    exit 1
+}
+umi_hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+
+umi_capture_services() {
+    local init name link
+    echo UMI-SERVICE-STATE-1
+    for init in /etc/init.d/*; do
+        [[ -f "$init" ]] || continue
+        name=${init##*/}
+        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || umi_die 'unsupported service name'
+        echo "service $name"
+        for link in /etc/rc.d/[SK][0-9][0-9]"$name"; do
+            [[ -L "$link" ]] || continue
+            [[ $(readlink "$link") = "../init.d/$name" ]] || umi_die 'nonstandard service link; review manually'
+            echo "link ${link##*/}"
+        done
+    done
+}
+
+umi_services_check() {
+    local file=$1 kind name extra
+    declare -A services=() started=()
+    [[ -f "$file" && $(stat -c %s "$file") -le 65536 ]] || umi_die 'missing/oversized service state'
+    [[ $(head -n1 "$file") = UMI-SERVICE-STATE-1 ]] || umi_die 'invalid service state header'
+    while read -r kind name extra; do
+        case "$kind" in
+            UMI-SERVICE-STATE-1) [[ -z "$name$extra" ]] || umi_die 'invalid service header' ;;
+            service)
+                [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && -z "$extra" && ! ${services[$name]+seen} ]] || umi_die 'invalid service record'
+                services[$name]=1 ;;
+            link)
+                [[ "$name" =~ ^[SK][0-9][0-9][a-zA-Z0-9][a-zA-Z0-9_.-]*$ && -z "$extra" ]] || umi_die 'invalid service link'
+                [[ ${services[${name:3}]+seen} ]] || umi_die 'link has no service record'
+                if [[ $name = S* ]]; then started[${name:3}]=1; fi ;;
+            *) umi_die 'invalid service state' ;;
+        esac
+    done < "$file"
+    # An absent record keeps the new system's default. A recorded, disabled
+    # boot/done would remove the links that migrate and clear sysupgrade.tgz.
+    for name in boot done; do
+        [[ ! ${services[$name]+seen} || ${started[$name]+seen} ]] ||
+            umi_die "cannot preserve disabled $name service during configuration restore"
+    done
+}
+
+umi_restore_services() {
+    local file=$1 root=$2 kind name extra service
+    umi_services_check "$file"
+    mkdir -p "$root/etc/rc.d"
+    while read -r kind name extra; do
+        case "$kind" in
+            service)
+                rm -f -- "$root/etc/rc.d/"[SK][0-9][0-9]"$name" ;;
+            link)
+                service=${name:3}
+                if [[ -f "$root/etc/init.d/$service" ]]; then
+                    ln -sf "../init.d/$service" "$root/etc/rc.d/$name"
+                fi ;;
+        esac
+    done < "$file"
+    # This known legacy script unconditionally resets network/DHCP/firewall and
+    # disables services even AFTER OpenWrt has restored sysupgrade.tgz.
+    rm -f -- "$root/etc/uci-defaults/99-umi-final"
+}
+
+umi_geometry() {
+    local p1start=$1 p1size=$2 p2start=$3 p2size=$4 disksize=$5 rootbytes=$6 n
+    for n in "$@"; do [[ "$n" =~ ^[1-9][0-9]{0,11}$ ]] || return 1; done
+    [[ "$p1start" = 65536 && "$p1size" = 65536 && "$p2start" = 196608 ]] || return 1
+    ((p2size % 8 == 0 && p2size <= 4294967295 && p2size * 512 >= rootbytes && p2start + p2size <= disksize))
+}
+
+umi_manifest() {
+    local key value line
+    declare -gA M=()
+    while IFS= read -r line; do
+        [[ "$line" = *=* ]] || umi_die 'invalid manifest line'
+        key=${line%%=*}; value=${line#*=}
+        case "$key" in
+            format|board|boot_sha256|kernel_sha256|dtb_sha256|root_gz_sha256|root_sha256|root_bytes|root_free_bytes) ;;
+            *) umi_die 'unknown manifest key' ;;
+        esac
+        [[ ! ${M[$key]+present} ]] || umi_die 'duplicate manifest key'
+        M[$key]=$value
+    done < "$STAGE/CONTROL"
+    [[ ${#M[@]} = 9 && ${M[format]} = umi-vendor-sysupgrade-1 && ${M[board]} = umi,um3568m2 ]] || umi_die 'wrong image format/board'
+    for key in boot_sha256 kernel_sha256 dtb_sha256 root_gz_sha256 root_sha256; do
+        [[ ${M[$key]} =~ ^[0-9a-f]{64}$ ]] || umi_die 'invalid digest'
+    done
+    for key in root_bytes root_free_bytes; do
+        [[ ${M[$key]} =~ ^[1-9][0-9]{0,10}$ ]] || umi_die 'invalid rootfs size'
+    done
+    (( M[root_bytes] <= 4294967296 && M[root_free_bytes] >= 134217728 && M[root_free_bytes] < M[root_bytes] )) || umi_die 'rootfs size/reserve outside supported range'
+}
+
+# Decode only non-zero 4 KiB blocks into tmpfs. Recheck the RAM and tmpfs
+# budgets before every bounded chunk. Never trust an archive's sparse estimate.
+umi_sparse_root() {
+    local root=$1 bytes=$2 at=0 blocks chunk used tmpfree memfree
+    (( bytes % 4096 == 0 )) || umi_die 'rootfs length is not 4 KiB aligned'
+    blocks=$((bytes / 4096))
+    : > "$root"
+    while ((at < blocks)); do
+        chunk=$((blocks - at))
+        if ((chunk > 4096)); then chunk=4096; fi
+        used=$(( $(stat -c %b "$root") * 512 ))
+        tmpfree=$(df -Pk "$STAGE" | awk 'END {printf "%.0f", $4 * 1024}')
+        memfree=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024}' /proc/meminfo)
+        ((used + chunk * 4096 <= 805306368)) || umi_die 'sparse rootfs exceeds the 768 MiB staging budget'
+        ((tmpfree >= chunk * 4096 + 134217728 && memfree >= chunk * 4096 + 134217728)) ||
+            umi_die 'insufficient /tmp or available RAM for rootfs verification'
+        dd of="$root" iflag=fullblock bs=4096 count="$chunk" seek="$at" conv=sparse status=none ||
+            umi_die 'cannot stage sparse rootfs'
+        at=$((at + chunk))
+        [[ $(stat -c %s "$root") = "$((at * 4096))" ]] || umi_die 'truncated rootfs'
+    done
+    [[ $(head -c 1 | wc -c | tr -d ' ') = 0 ]] || umi_die 'oversized rootfs'
+}
+
+umi_debugfs() {
+    debugfs -R "$1" "$STAGE/root.ext4" 2>> "$STAGE/debugfs.log"
+}
+
+umi_require_executable() {
+    local name=$1 info mode
+    info=$(umi_debugfs "stat $name") || umi_die "cannot inspect $name"
+    if [[ $name = /sbin/init && $info = *'Type: symlink'* ]]; then
+        case "$info" in
+            *'Fast link dest: "/sbin/procd"'*|*'Fast link dest: "procd"'*) name=/sbin/procd ;;
+            *) umi_die 'unsupported /sbin/init symlink' ;;
+        esac
+        info=$(umi_debugfs "stat $name") || umi_die 'cannot inspect procd'
+    fi
+    [[ $info = *'Type: regular'* && $info =~ Mode:[[:space:]]*([0-7]{3,5}) ]] ||
+        umi_die "missing rootfs executable: $name"
+    mode=${BASH_REMATCH[1]}
+    (( (8#$mode & 0111) != 0 )) || umi_die "rootfs file not executable: $name"
+    [[ $info =~ [[:space:]]Size:[[:space:]]*[1-9][0-9]* ]] || umi_die "empty rootfs executable: $name"
+}
+
+umi_verify_root() {
+    local path info
+    e2fsck -fn "$STAGE/root.ext4" > "$STAGE/preflight-fsck.log" 2>&1 ||
+        umi_die 'rootfs failed read-only filesystem check'
+    umi_require_executable /sbin/init
+    umi_require_executable /usr/libexec/umi-sysupgrade
+    umi_debugfs 'cat /lib/upgrade/platform.sh' | grep -F '# BEGIN UMI SYSUPGRADE V1' >/dev/null ||
+        umi_die 'rootfs lacks platform dispatcher'
+    umi_debugfs 'cat /lib/preinit/79_move_config' | grep -F '# UMI backup lives on p2' >/dev/null ||
+        umi_die 'rootfs lacks p2 backup guard'
+    for path in /etc/umi-sysupgrade-experimental /etc/umi-expand-emmc.pending /etc/uci-defaults/99-umi-final; do
+        info=$(umi_debugfs "stat $path") || umi_die "cannot check $path"
+        [[ -z $info ]] || umi_die "image contains local control state: $path"
+    done
+    ROOT_VERIFIED=${M[root_sha256]}
+}
+
+umi_no_expansion() {
+    [[ ! -e /etc/umi-expand-emmc.pending && ! -L /etc/umi-expand-emmc.pending ]] ||
+        umi_die 'finish pending eMMC expansion and reboot before upgrading'
+}
+
+umi_unpack() {
+    local image=$1 mode owner size date time name count=0 total=0
+    declare -A seen=()
+    # GNU tar is required so verbose listing fields and failure semantics are known.
+    tar --version | grep -q 'GNU tar' || umi_die 'GNU tar package is required'
+    tar --numeric-owner -tvf "$image" > "$STAGE/members" || umi_die 'cannot list archive'
+    while read -r mode owner size date time name; do
+        [[ "$mode" = -* && "$size" =~ ^[1-9][0-9]{0,9}$ ]] || umi_die 'nonregular/invalid archive member'
+        case "$name" in
+            CONTROL) ((size <= 4096)) || umi_die 'manifest too large' ;;
+            kernel) ((size <= 31457280)) || umi_die 'kernel too large' ;;
+            dtb) ((size <= 2097152)) || umi_die 'dtb too large' ;;
+            root.ext4.gz) ((size <= 536870912)) || umi_die 'compressed rootfs too large' ;;
+            *) umi_die 'unexpected archive path' ;;
+        esac
+        [[ ! ${seen[$name]+present} ]] || umi_die 'duplicate archive member'
+        seen[$name]=$size
+        total=$((total + size)); count=$((count + 1))
+    done < "$STAGE/members"
+    [[ $count = 4 ]] || umi_die 'incomplete archive'
+    ((seen[kernel] + seen[dtb] <= 31457280)) || umi_die 'kernel and dtb exceed boot budget'
+    local tmpfree memfree needed
+    tmpfree=$(df -Pk /tmp | awk 'END {printf "%.0f", $4 * 1024}')
+    memfree=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024}' /proc/meminfo)
+    needed=$((total + 134217728))
+    ((tmpfree >= needed && memfree >= needed)) || umi_die 'insufficient /tmp or available RAM for payload + 128 MiB reserve'
+    for name in CONTROL kernel dtb root.ext4.gz; do
+        # Stream ONLY known members to our own files; never extract archive paths/links.
+        tar -xOf "$image" "$name" > "$STAGE/$name" || umi_die 'archive extraction failed'
+        [[ $(stat -c %s "$STAGE/$name") = "${seen[$name]}" ]] || umi_die 'archive size mismatch'
+    done
+    umi_manifest
+    [[ $(umi_hash "$STAGE/kernel") = "${M[kernel_sha256]}" && $(umi_hash "$STAGE/dtb") = "${M[dtb_sha256]}" && $(umi_hash "$STAGE/root.ext4.gz") = "${M[root_gz_sha256]}" ]] || umi_die 'payload checksum mismatch'
+    [[ $(od -An -tx1 -j56 -N4 "$STAGE/kernel" | tr -d ' \n') = 41524d64 ]] || umi_die 'not a raw ARM64 kernel'
+    [[ $(od -An -tx1 -N4 "$STAGE/dtb" | tr -d ' \n') = d00dfeed ]] || umi_die 'not a device tree'
+    [[ $(fdtget -t s "$STAGE/dtb" / compatible) = 'umi,um3568m2 rockchip,rk3568' ]] ||
+        umi_die 'unexpected DTB root compatible'
+    ROOT_VERIFIED=
+    gzip -dc "$STAGE/root.ext4.gz" | umi_sparse_root "$STAGE/root.ext4" "${M[root_bytes]}" ||
+        umi_die 'rootfs decompression or sparse staging failed'
+    [[ $(umi_hash "$STAGE/root.ext4") = "${M[root_sha256]}" ]] || umi_die 'expanded rootfs checksum mismatch'
+    head -c 2048 "$STAGE/root.ext4" > "$STAGE/superblock"
+    [[ $(od -An -tx1 -j1080 -N2 "$STAGE/superblock" | tr -d ' \n') = 53ef ]] || umi_die 'not an ext4 rootfs'
+    [[ $(od -An -tu4 -j1048 -N4 "$STAGE/superblock" | tr -d ' \n') = 2 ]] || umi_die 'rootfs must use 4 KiB blocks'
+    local blocks freeblocks
+    blocks=$(od -An -tu4 -j1028 -N4 "$STAGE/superblock" | tr -d ' \n')
+    freeblocks=$(od -An -tu4 -j1036 -N4 "$STAGE/superblock" | tr -d ' \n')
+    ((blocks * 4096 == M[root_bytes] && freeblocks * 4096 == M[root_free_bytes])) || umi_die 'rootfs geometry/reserve mismatch'
+}
+
+umi_boot_disk() {
+    # The vendor boot.scr selects MBR partition 2 by PARTUUID. Reject duplicate
+    # IDs across attached disks, stale kernel geometry and booting from p1.
+    local arg root= dev name id sectors found=
+    local -a args
+    read -r -a args < /proc/cmdline || umi_die 'cannot read boot arguments'
+    for arg in "${args[@]}"; do
+        case "$arg" in
+            root=*) [[ -z $root && $arg != root= ]] || umi_die 'ambiguous root argument'; root=${arg#root=} ;;
+        esac
+    done
+    [[ $root =~ ^PARTUUID=([a-fA-F0-9]{8})-02$ ]] || umi_die 'expected MBR PARTUUID for p2'
+    root=${BASH_REMATCH[1],,}
+    for dev in /sys/class/block/*; do
+        name=${dev##*/}
+        [[ $name =~ ^(mmcblk[0-9]+|[sv]d[a-z]+|nvme[0-9]+n[0-9]+)$ && ! -e $dev/partition ]] || continue
+        read -r sectors < "$dev/size" || umi_die "cannot read disk size: $name"
+        [[ $sectors = 0 ]] && continue
+        [[ $sectors =~ ^[1-9][0-9]*$ && -b /dev/$name ]] || umi_die "unavailable disk: $name"
+        id=$(od -An -tx4 -j440 -N4 "/dev/$name" | tr -d ' \n') || umi_die "cannot read disk ID: $name"
+        [[ $id =~ ^[a-f0-9]{8}$ ]] || umi_die "short disk ID read: $name"
+        [[ $id = "$root" ]] || continue
+        [[ -z $found ]] || umi_die 'ambiguous boot disk ID'
+        found=$name
+    done
+    [[ $found =~ ^mmcblk[0-9]+$ && $root != 00000000 ]] || umi_die 'cannot identify boot eMMC'
+    printf '%s\n' "$found"
+}
+
+umi_check_mbr() {
+    local path=$1 sectors=$2
+    [[ $(stat -c %s "$path") = 512 &&
+       $(od -An -tx1 -j510 -N2 "$path" | tr -d ' \n') = 55aa ]] || umi_die 'not an MBR disk'
+    [[ $(od -An -tx1 -j450 -N1 "$path" | tr -d ' \n') = 83 &&
+       $(od -An -tx1 -j466 -N1 "$path" | tr -d ' \n') = 83 &&
+       $(od -An -v -tx1 -j478 -N32 "$path" | tr -d ' 0\n') = '' ]] ||
+        umi_die 'expected exactly MBR Linux slots 1 and 2'
+    [[ $(od -An -tu4 -j454 -N4 "$path" | tr -d ' \n') = 65536 &&
+       $(od -An -tu4 -j458 -N4 "$path" | tr -d ' \n') = 65536 &&
+       $(od -An -tu4 -j470 -N4 "$path" | tr -d ' \n') = 196608 &&
+       $(od -An -tu4 -j474 -N4 "$path" | tr -d ' \n') = "$sectors" ]] ||
+        umi_die 'MBR differs from kernel partition geometry; reboot and check expansion'
+}
+
+umi_unmounted() {
+    [[ $1 =~ ^[0-9]+:[0-9]+$ ]] &&
+        awk -v d="$1" 'NF >= 10 && $5=="/" {root=1} $3==d {found=1}
+            END {exit !(root && !found)}' /proc/self/mountinfo
+}
+
+umi_device() {
+    local diskdev p2sectors
+    [[ $(cat /tmp/sysinfo/board_name) = umi,um3568m2 ]] || umi_die 'wrong board'
+    diskdev=$(umi_boot_disk) || umi_die 'cannot resolve boot disk'
+    [[ "$diskdev" =~ ^mmcblk[0-9]+$ ]] || umi_die 'only eMMC is supported'
+    [[ $(cat "/sys/class/block/$diskdev/queue/logical_block_size") = 512 ]] || umi_die 'unsupported MMC sector size'
+    [[ $(cat "/sys/class/block/$diskdev/device/type") = MMC &&
+       $(cat "/sys/class/block/$diskdev/removable") = 0 ]] || umi_die 'not a non-removable eMMC device'
+    DISK=/dev/$diskdev; P1=${DISK}p1; P2=${DISK}p2
+    [[ -b "$DISK" && -b "$P1" && -b "$P2" ]] || umi_die 'missing block devices'
+    [[ $(cat "/sys/class/block/$diskdev/ro") = 0 ]] || umi_die 'read-only disk'
+    local p
+    for p in /sys/class/block/"$diskdev"p*; do
+        [[ ${p##*/} = "${diskdev}p1" || ${p##*/} = "${diskdev}p2" ]] || umi_die 'extra partitions are not supported'
+    done
+    umi_geometry "$(cat /sys/class/block/${diskdev}p1/start)" "$(cat /sys/class/block/${diskdev}p1/size)" \
+        "$(cat /sys/class/block/${diskdev}p2/start)" "$(cat /sys/class/block/${diskdev}p2/size)" \
+        "$(cat /sys/class/block/$diskdev/size)" "${M[root_bytes]}" || umi_die 'unsupported partition geometry/capacity'
+    dd if="$DISK" of="$STAGE/mbr.before" bs=512 count=1 2> "$STAGE/mbr-read.log" || umi_die 'cannot read MBR'
+    p2sectors=$(cat "/sys/class/block/${diskdev}p2/size")
+    umi_check_mbr "$STAGE/mbr.before" "$p2sectors"
+    if [[ $1 = check ]]; then
+        awk -v d="$(cat "/sys/class/block/${diskdev}p2/dev")" \
+            '$3==d && $5=="/" && / - ext4 / {ok=1} END {exit !ok}' /proc/self/mountinfo ||
+            umi_die 'mounted ext4 root does not match boot p2'
+    fi
+    local devnum
+    devnum=$(cat "/sys/class/block/${diskdev}p1/dev")
+    umi_unmounted "$devnum" || umi_die 'cannot confirm p1 is unmounted; check mountinfo before upgrading'
+    e2fsck -fn "$P1" > "$STAGE/p1-fsck.log" 2>&1 || umi_die 'p1 needs offline filesystem repair'
+    mkdir "$STAGE/boot" "$STAGE/root"
+    mount -t ext4 -o ro,noload "$P1" "$STAGE/boot" || umi_die 'cannot inspect p1'
+    BOOT_MOUNTED=1
+    local f
+    for f in boot.scr kernel.img rockchip.dtb; do
+        [[ -f "$STAGE/boot/$f" && ! -L "$STAGE/boot/$f" ]] || umi_die 'unexpected boot files'
+        [[ $(stat -c %h "$STAGE/boot/$f") = 1 ]] || umi_die 'hard-linked boot files are unsupported'
+    done
+    [[ $(umi_hash "$STAGE/boot/boot.scr") = "${M[boot_sha256]}" ]] || umi_die 'boot.scr does not match the tested boot chain'
+    local free old new
+    free=$(df -Pk "$STAGE/boot" | awk 'END {printf "%.0f", $4 * 1024}')
+    # Only allocated blocks can be reclaimed if an old boot file happens to be sparse.
+    old=$(( ( $(stat -c %b "$STAGE/boot/kernel.img") + $(stat -c %b "$STAGE/boot/rockchip.dtb") ) * 512 ))
+    new=$(( $(stat -c %s "$STAGE/kernel") + $(stat -c %s "$STAGE/dtb") ))
+    ((new + 1048576 <= free + old)) || umi_die 'p1 has insufficient space'
+    umount "$STAGE/boot" || umi_die 'cannot unmount p1'
+    BOOT_MOUNTED=0
+}
+
+umi_backup_check() {
+    local backup=$1
+    [[ -f "$backup" && $(stat -c %d "$backup") = "$(stat -c %d /tmp)" ]] || umi_die 'backup must be a regular file in RAM'
+    (( $(stat -c %s "$backup") <= 100663296 )) || umi_die 'backup exceeds the 96 MiB limit; save bulk data externally'
+    gzip -t "$backup" || umi_die 'backup gzip is damaged'
+    tar -tzf "$backup" > "$STAGE/backup.list" || umi_die 'backup archive is damaged'
+    # Backup is restored by OpenWrt preinit. Reject traversal before accepting it.
+    local name
+    while IFS= read -r name; do
+        case "/$name/" in //*|*/../*) umi_die 'unsafe backup path' ;; esac
+        while [[ $name = ./* ]]; do name=${name#./}; done
+        case "$name" in /*|*//*|*/./*) umi_die 'noncanonical backup path' ;; esac
+        case "$name" in root/umi-sysupgrade-migration|root/umi-sysupgrade-migration/*)
+            umi_die 'backup includes stale migration state; save it separately' ;;
+        esac
+        [[ "$name" != etc/uci-defaults/99-umi-final ]] || umi_die 'backup contains the legacy configuration-reset script'
+        [[ "$name" != etc/umi-expand-emmc.pending ]] || umi_die 'backup includes a pending eMMC expansion'
+    done < "$STAGE/backup.list"
+    local expanded
+    tar --numeric-owner -tvzf "$backup" > "$STAGE/backup.sizes" || umi_die 'cannot inspect backup sizes'
+    expanded=$(awk '{if ($3 !~ /^[0-9]+$/) exit 1; total += $3} END {printf "%.0f", total}' "$STAGE/backup.sizes") || umi_die 'invalid backup size listing'
+    (( expanded + $(stat -c %s "$backup") + 16777216 <= M[root_free_bytes] )) || umi_die 'expanded backup exceeds conservative rootfs free-space budget'
+}
+
+umi_write() {
+    local devnum backup=${UPGRADE_BACKUP:-} init target
+    umi_no_expansion
+    [[ -n ${ROOT_VERIFIED:-} && $ROOT_VERIFIED = "${M[root_sha256]}" ]] || umi_die 'rootfs must pass preflight before writing'
+    devnum=$(cat "/sys/class/block/${P2##*/}/dev")
+    umi_unmounted "$devnum" || umi_die 'cannot confirm root partition is unmounted; write requires sysupgrade RAM stage'
+    if [[ -n "$backup" ]]; then
+        umi_backup_check "$backup"
+        umi_services_check "$SERVICE_STATE"
+    fi
+    [[ $(umi_hash "$STAGE/root.ext4") = "$ROOT_VERIFIED" ]] || umi_die 'rootfs changed after preflight'
+    dd if="$DISK" of="$STAGE/mbr.current" bs=512 count=1 2> "$STAGE/mbr-read.log" || umi_die 'cannot reread MBR'
+    cmp -s "$STAGE/mbr.before" "$STAGE/mbr.current" || umi_die 'MBR changed after preflight'
+    umi_no_expansion
+    umi_phase writing-rootfs
+    echo 'UMI: writing p2; interruption from this point requires external recovery.' >&2
+    # Write the verified bytes, including zeroes in sparse holes. Never use
+    # conv=sparse for a block device: that would expose data from the old OS.
+    dd if="$STAGE/root.ext4" of="$P2" bs=4M conv=notrunc,fsync status=none || umi_die 'rootfs write failed'
+    sync
+    [[ $(dd if="$P2" bs=4M iflag=count_bytes count="${M[root_bytes]}" status=none | sha256sum | cut -d ' ' -f 1) = "${M[root_sha256]}" ]] || umi_die 'rootfs readback mismatch'
+    rm -f "$STAGE/root.ext4"
+    umi_phase checking-rootfs
+    e2fsck -pf "$P2" > "$STAGE/root-fsck.log" 2>&1 || { [[ $? = 1 ]] || umi_die 'rootfs filesystem check failed'; }
+    umi_phase expanding-rootfs
+    resize2fs "$P2" > "$STAGE/resize.log" 2>&1 || umi_die 'rootfs expansion failed'
+    e2fsck -pf "$P2" > "$STAGE/expanded-fsck.log" 2>&1 || { [[ $? = 1 ]] || umi_die 'expanded rootfs check failed'; }
+    umi_phase restoring-configuration
+    mount -t ext4 -o rw,noatime "$P2" "$STAGE/root" || umi_die 'cannot mount new rootfs'
+    ROOT_MOUNTED=1
+    init="$STAGE/root/sbin/init"
+    if [[ -L $init ]]; then
+        target=$(readlink "$init")
+        [[ $target = procd || $target = /sbin/procd ]] || umi_die 'unexpected init symlink after write'
+        init="$STAGE/root/sbin/procd"
+    fi
+    [[ ! -L $init && -f $init && -x $init && ! -L "$STAGE/root/usr/libexec/umi-sysupgrade" &&
+        -f "$STAGE/root/usr/libexec/umi-sysupgrade" && -x "$STAGE/root/usr/libexec/umi-sysupgrade" ]] ||
+        umi_die 'new rootfs lacks init/updater'
+    if [[ -n "$backup" ]]; then
+        cp "$backup" "$STAGE/root/sysupgrade.tgz" || umi_die 'configuration backup copy failed'
+        cmp -s "$backup" "$STAGE/root/sysupgrade.tgz" || umi_die 'configuration backup readback mismatch'
+        umi_restore_services "$SERVICE_STATE" "$STAGE/root"
+    fi
+    # Preserve explicit experimental opt-in; ordinary configuration restore follows on boot.
+    cp /etc/umi-sysupgrade-experimental "$STAGE/root/etc/umi-sysupgrade-experimental"
+    sync
+    umount "$STAGE/root" || umi_die 'new rootfs unmount failed'
+    ROOT_MOUNTED=0
+    umi_phase writing-boot-files
+    mount -t ext4 -o rw,noatime "$P1" "$STAGE/boot" || umi_die 'cannot mount boot partition'
+    BOOT_MOUNTED=1
+    # Single-slot p1 lacks room for a second complete kernel. This is NOT atomic/A-B.
+    cp "$STAGE/kernel" "$STAGE/boot/kernel.img" || umi_die 'kernel write failed'
+    cp "$STAGE/dtb" "$STAGE/boot/rockchip.dtb" || umi_die 'DTB write failed'
+    chmod 0644 "$STAGE/boot/kernel.img" "$STAGE/boot/rockchip.dtb"
+    sync
+    cmp -s "$STAGE/kernel" "$STAGE/boot/kernel.img" && cmp -s "$STAGE/dtb" "$STAGE/boot/rockchip.dtb" || umi_die 'boot payload readback mismatch'
+    [[ $(umi_hash "$STAGE/boot/boot.scr") = "${M[boot_sha256]}" ]] || umi_die 'boot.scr changed'
+    umount "$STAGE/boot" || umi_die 'boot unmount failed'
+    BOOT_MOUNTED=0
+    dd if="$DISK" of="$STAGE/mbr.after" bs=512 count=1 2> "$STAGE/mbr-read.log" || umi_die 'cannot reread MBR'
+    cmp -s "$STAGE/mbr.before" "$STAGE/mbr.after" || umi_die 'MBR unexpectedly changed'
+    umi_phase write-complete
+    echo 'UMI: payload and backup written; partition table and boot.scr preserved.' >&2
+}
+
+umi_cleanup() {
+    local status=${1:-$?} file
+    [[ ${ROOT_MOUNTED:-0} = 0 ]] || umount "$STAGE/root" || true
+    [[ ${BOOT_MOUNTED:-0} = 0 ]] || umount "$STAGE/boot" || true
+    if [[ -n ${LOGDIR:-} ]]; then
+        printf 'exit_status=%s\nlast_phase=%s\n' "$status" "${PHASE:-preflight}" > "$LOGDIR/result.txt"
+        # Keep small diagnostic logs, never copies of configuration/keys or payloads.
+        for file in p1-fsck.log preflight-fsck.log root-fsck.log resize.log expanded-fsck.log mbr-read.log; do
+            [[ -f ${STAGE:-}/$file ]] && head -c 65536 "$STAGE/$file" > "$LOGDIR/$file"
+        done
+        echo "UMI: diagnostics in $LOGDIR (RAM only; copy before reboot)." >&2
+    fi
+    # Only clean up a generated staging directory once mountinfo confirms
+    # neither it nor any of its children is still mounted.
+    if [[ ${STAGE:-} =~ ^/tmp/umi-sysupgrade\.[[:alnum:]]+$ ]] &&
+        awk -v dir="$STAGE" 'NF >= 10 && $5=="/" {root=1}
+            $5==dir || index($5, dir "/")==1 {busy=1}
+            END {exit !(root && !busy)}' /proc/self/mountinfo; then
+        rm -rf -- "$STAGE"
+    fi
+    if [[ ${HAVE_UPGRADE_LOCK:-0} = 1 ]]; then rmdir /tmp/umi-sysupgrade.lock 2>/dev/null || true; fi
+}
+
+umi_main() {
+    [[ $EUID = 0 ]] || umi_die 'root required'
+    if [[ $# = 1 && $1 = capture-services ]]; then
+        umi_no_expansion
+        [[ ! -e /tmp/umi-sysupgrade.lock ]] || umi_die 'another upgrade or expansion is running'
+        umi_capture_services
+        return
+    fi
+    [[ $# = 2 && ( $1 = check || $1 = write ) ]] || umi_die 'usage: umi-sysupgrade check|write IMAGE'
+    [[ ${FORCE:-0} != 1 ]] || umi_die 'forced upgrades are forbidden'
+    [[ $(cat /etc/umi-sysupgrade-experimental 2>/dev/null) = I-accept-no-rollback ]] || umi_die 'experimental support is locked; see docs/MAINTENANCE.md'
+    local mode=$1 image
+    awk '$2=="/tmp" && $3=="tmpfs" {ok=1} END {exit !ok}' /proc/mounts || umi_die '/tmp must be tmpfs'
+    image=$(readlink -f "$2")
+    [[ -f "$image" && $(stat -c %d "$image") = "$(stat -c %d /tmp)" ]] || umi_die 'image must be on the /tmp RAM filesystem'
+    # This exact release lost network access in its first hardware upgrade.
+    # Keep rejecting it even after a later firmware is explicitly unlocked.
+    [[ $(umi_hash "$image") != febb603aa06b64c1c722bb0aca777cbcecf4816ad165c0241407bd13017444a3 ]] || umi_die 'this legacy image is quarantined after a failed hardware upgrade; use a reviewed recovery image'
+    (( $(stat -c %s "$image") <= 574619648 )) || umi_die 'archive exceeds supported size'
+    for command in bash tar gzip sha256sum stat head od cmp e2fsck resize2fs df wc tr mktemp readlink ln dd debugfs fdtget; do
+        command -v "$command" >/dev/null || umi_die "missing runtime tool: $command"
+    done
+    dd if=/dev/null of=/dev/null iflag=fullblock,count_bytes conv=sparse count=0 status=none ||
+        umi_die 'GNU dd (coreutils-dd) required'
+    mkdir /tmp/umi-sysupgrade.lock || umi_die 'another upgrade check/write or expansion is running'
+    HAVE_UPGRADE_LOCK=1
+    STAGE=''; BOOT_MOUNTED=0; ROOT_MOUNTED=0; SERVICE_STATE=/tmp/umi-sysupgrade-services
+    trap 'umi_cleanup "$?"' EXIT
+    trap 'exit 1' INT TERM
+    umi_no_expansion
+    STAGE=$(mktemp -d /tmp/umi-sysupgrade.XXXXXXXX)
+    umask 077
+    LOGDIR=$(mktemp -d /tmp/umi-upgrade-log.XXXXXXXX)
+    umi_phase validating-payload
+    umi_unpack "$image"
+    umi_phase validating-rootfs
+    umi_verify_root
+    rm -f "$STAGE/root.ext4.gz"
+    umi_phase validating-device
+    umi_device "$mode"
+    if [[ $mode = check ]]; then
+        if [[ ${SAVE_CONFIG:-1} = 1 ]]; then
+            umi_capture_services > "$STAGE/service-test"
+            umi_services_check "$STAGE/service-test"
+            /sbin/sysupgrade -b "$STAGE/backup-test.tgz" || umi_die 'configuration backup test failed'
+            umi_backup_check "$STAGE/backup-test.tgz"
+        fi
+        echo 'UMI: image and device checks passed.' >&2
+        umi_phase check-complete
+    else
+        umi_write
+    fi
+}
+
+if [[ ${BASH_SOURCE[0]} = "$0" ]]; then umi_main "$@"; fi

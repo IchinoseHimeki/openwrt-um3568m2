@@ -1,0 +1,57 @@
+# Repository-local tooling
+/.agents/
+/.aws/
+/.codex/
+/.idea/
+/.vscode/
+.DS_Store
+
+# Local OpenWrt checkouts
+/openwrt_source_code/
+/openwrt/
+
+# Nokia XG-040G-MD workspaces
+/ponwrt-xg040g-md-codex-*/
+/xg040g-md-codex-*/
+/xg040g-md-ponwrt-handoff/
+
+# Build workspaces and caches
+/out/
+/work/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated firmware and packages
+*.img
+*.img.gz
+*.img.xz
+*.bin
+*.dtb
+*.itb
+*.ubi
+*.ubifs
+*.squashfs
+*.tar
+*.tar.gz
+*.tar.xz
+*.tgz
+*.zip
+*.apk
+*.ipk
+*.log
+
+# Local release artifacts and board inputs
+/release/
+/board/vendor-boot/
+/board/dts/
+/vendor/
+
+# Secrets and local environment files
+.env
+.env.*
+*.key
+private*.pem
+*-private.pem

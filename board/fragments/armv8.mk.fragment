@@ -1,0 +1,13 @@
+define Device/umi_um3568m2
+  $(Device/rk3568)
+  DEVICE_VENDOR := UMI
+  DEVICE_MODEL := UM3568M2 X4s v13
+  DEVICE_DTS := rk3568-umi-um3568m2
+  SUPPORTED_DEVICES := umi,um3568m2
+  DEVICE_PACKAGES := kmod-r8169 r8169-firmware
+
+  # No matching upstream board-specific U-Boot target exists.
+  # The external assembler reuses the seller MBR/SPL/U-Boot/boot.scr layout.
+  IMAGES :=
+endef
+TARGET_DEVICES += umi_um3568m2

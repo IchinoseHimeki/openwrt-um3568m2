@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+START=20
+STOP=90
+
+start() {
+    [ -f /etc/umi-expand-emmc.pending ] || return 0
+    local output rc=0
+    output="$(/usr/sbin/umi-expand-emmc finish 2>&1)" || rc=$?
+    logger -t umi-expand-emmc "finish exit=$rc $output" || :
+    return "$rc"
+}

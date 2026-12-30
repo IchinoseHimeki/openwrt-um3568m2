@@ -1,0 +1,27 @@
+name: Project checks
+
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    container:
+      image: node:24-bookworm
+    steps:
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          apt-get install -y device-tree-compiler e2fsprogs git make python3 unzip fdisk busybox gcc libc6-dev curl ca-certificates zstd
+          curl -fsSL --retry 3 -o /tmp/fwtool.tar.zst https://sources.openwrt.org/fwtool-2025.10.03~04cd252e.tar.zst
+          echo 'd0c72a6326aa5a5ee8360b0727075643aec63febc4849ab8f13aed315115d7ab  /tmp/fwtool.tar.zst' | sha256sum -c -
+          mkdir /tmp/fwtool-src
+          tar --zstd -xf /tmp/fwtool.tar.zst -C /tmp/fwtool-src --strip-components=1
+          cc -O2 -o /usr/local/bin/fwtool /tmp/fwtool-src/fwtool.c
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run host tests
+        run: UMI_STRICT_TESTS=1 UMI_TEST_BUSYBOX=1 ./tests/run.sh
